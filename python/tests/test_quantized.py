@@ -681,6 +681,91 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     self.assertEqual(y_q.shape, y_hat.shape)
                     self.assertLess((y_q - y_hat).abs().max(), 2e-3)
 
+    def test_fp_qmm_non_multiple_of_32(self):
+        # nvfp4's group_size of 16 lets the quantized dim be a multiple of 16
+        # but not of 32; the qmm kernels tile that dim by 32 and must bound
+        # the 16-wide tail tile.
+        key = mx.random.key(0)
+        k1, k2 = mx.random.split(key)
+        mode = "nvfp4"
+
+        # transpose=True: K % 32 == 16. M >= 33 keeps the shape on the tiled
+        # kernel for every chip (the qmv batch limit caps at 32).
+        for M, K, N in [(50, 1040, 128), (33, 528, 64)]:
+            with self.subTest(M=M, K=K, N=N, transpose=True):
+                x = mx.random.normal(shape=(M, K), key=k1)
+                w = mx.random.normal(shape=(N, K), key=k2)
+                w_q, scales = mx.quantize(w, mode=mode)
+                w_hat = mx.dequantize(w_q, scales, mode=mode)
+                y_q = mx.quantized_matmul(x, w_q, scales, transpose=True, mode=mode)
+                y_hat = x @ mx.swapaxes(w_hat, -1, -2)
+                self.assertEqual(y_q.shape, y_hat.shape)
+                self.assertLess((y_q - y_hat).abs().max(), 1e-3)
+
+        # transpose=False: N % 32 == 16. An unbounded store of the tail tile
+        # spills onto the next output row and races the threadgroup that owns
+        # it, so also check that two identical runs agree bit for bit.
+        M, K, N = 50, 512, 1040
+        with self.subTest(M=M, K=K, N=N, transpose=False):
+            x = mx.random.normal(shape=(M, K), key=k1)
+            w = mx.random.normal(shape=(K, N), key=k2)
+            w_q, scales = mx.quantize(w, mode=mode)
+            w_hat = mx.dequantize(w_q, scales, mode=mode)
+            y_q = mx.quantized_matmul(x, w_q, scales, transpose=False, mode=mode)
+            y_q2 = mx.quantized_matmul(x, w_q, scales, transpose=False, mode=mode)
+            y_hat = x @ w_hat
+            self.assertEqual(y_q.shape, y_hat.shape)
+            self.assertLess((y_q - y_hat).abs().max(), 1e-3)
+            self.assertTrue(mx.array_equal(y_q, y_q2))
+
+    def test_fp_gather_qmm_non_multiple_of_32(self):
+        # K % 32 == 16 through both gather_qmm kernels: the sorted-indices
+        # (MoE prefill) kernel and the tiled gather kernel.
+        key = mx.random.key(0)
+        k1, k2, k3 = mx.random.split(key, 3)
+        mode = "nvfp4"
+        T, E, K, N = 64, 4, 1040, 128
+
+        w = mx.random.normal(shape=(E, N, K), key=k2)
+        w_q, scales = mx.quantize(w, mode=mode)
+        w_hat = mx.dequantize(w_q, scales, mode=mode)
+
+        with self.subTest(sorted_indices=True):
+            x = mx.random.normal(shape=(T, 1, K), key=k1)
+            rhs = mx.sort((mx.random.uniform(shape=(T,), key=k3) * E).astype(mx.uint32))
+            y_q = mx.gather_qmm(
+                x,
+                w_q,
+                scales,
+                rhs_indices=rhs,
+                transpose=True,
+                mode=mode,
+                sorted_indices=True,
+            )
+            w_sel = mx.take(w_hat, rhs, axis=0)
+            y_hat = x @ mx.swapaxes(w_sel, -1, -2)
+            self.assertEqual(y_q.shape, y_hat.shape)
+            self.assertLess((y_q - y_hat).abs().max(), 1e-3)
+
+        with self.subTest(sorted_indices=False):
+            B, M = 8, 50
+            x = mx.random.normal(shape=(B, M, K), key=k1)
+            lhs = mx.arange(B, dtype=mx.uint32)
+            rhs = (mx.random.uniform(shape=(B,), key=k3) * E).astype(mx.uint32)
+            y_q = mx.gather_qmm(
+                x,
+                w_q,
+                scales,
+                lhs_indices=lhs,
+                rhs_indices=rhs,
+                transpose=True,
+                mode=mode,
+            )
+            w_sel = mx.take(w_hat, rhs, axis=0)
+            y_hat = x @ mx.swapaxes(w_sel, -1, -2)
+            self.assertEqual(y_q.shape, y_hat.shape)
+            self.assertLess((y_q - y_hat).abs().max(), 1e-3)
+
     def test_mode_error_cases(self):
         w = mx.random.normal(shape=(256, 256))
         x = mx.random.normal(shape=(1, 256))
